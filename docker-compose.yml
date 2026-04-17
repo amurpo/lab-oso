@@ -1,0 +1,192 @@
+services:
+
+  # ── Base de datos principal ───────────────────────────────
+  postgres:
+    image: postgres:15
+    container_name: pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: admin
+      POSTGRES_DB: app_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:Z
+      - pg_data:/var/lib/postgresql/data:Z
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin -d app_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # ── Almacén analítico ─────────────────────────────────────
+  clickhouse:
+    image: clickhouse/clickhouse-server:latest
+    container_name: ch
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: admin
+      CLICKHOUSE_PASSWORD: admin123
+    ports:
+      - "8123:8123"
+      - "9002:9000"
+    volumes:
+      - ch_data:/var/lib/clickhouse:Z
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8123/ping | grep -q Ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # ── Almacén de objetos ────────────────────────────────────
+  minio:
+    image: minio/minio:latest
+    container_name: minio
+    command: server /data --console-address ":9001"
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: admin123
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data:Z
+
+  # ── Visualización ─────────────────────────────────────────
+  metabase:
+    image: metabase/metabase:latest
+    container_name: metabase
+    restart: unless-stopped
+    environment:
+      MB_DB_FILE: /metabase-data/metabase.db
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    volumes:
+      - metabase_data:/metabase-data:Z
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:3000/api/health | grep -q ok"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 90s
+
+  # ── Airflow: inicialización (corre una vez y termina) ─────
+  airflow-init:
+    image: apache/airflow:2.9.3-python3.10
+    container_name: airflow-init
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://admin:admin@postgres/app_db
+      _PIP_ADDITIONAL_REQUIREMENTS: "psycopg2-binary clickhouse-connect"
+    entrypoint:
+      - bash
+      - -c
+      - "airflow db init && airflow users create --username admin --password admin --firstname Admin --lastname Lab --role Admin --email admin@lab.com || true && echo 'airflow-init: DONE'"
+    restart: "no"
+
+  # ── Airflow: webserver ────────────────────────────────────
+  airflow-web:
+    image: apache/airflow:2.9.3-python3.10
+    container_name: airflow-web
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    environment:
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://admin:admin@postgres/app_db
+      _PIP_ADDITIONAL_REQUIREMENTS: "psycopg2-binary clickhouse-connect"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:Z
+      - ./airflow/logs:/opt/airflow/logs:Z
+    ports:
+      - "8080:8080"
+    command: webserver
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/health | grep -q healthy"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 30s
+
+  # ── Airflow: scheduler ────────────────────────────────────
+  airflow-scheduler:
+    image: apache/airflow:2.9.3-python3.10
+    container_name: airflow-scheduler
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    environment:
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://admin:admin@postgres/app_db
+      _PIP_ADDITIONAL_REQUIREMENTS: "psycopg2-binary clickhouse-connect"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:Z
+      - ./airflow/logs:/opt/airflow/logs:Z
+    command: scheduler
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname \"$(hostname)\""]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 30s
+
+  # ── Setup automático de Metabase (corre una vez y termina) ─
+  metabase-setup:
+    image: python:3.11-slim
+    container_name: metabase-setup
+    depends_on:
+      metabase:
+        condition: service_healthy
+    environment:
+      METABASE_URL: http://metabase:3000
+    volumes:
+      - ./setup_metabase.py:/setup_metabase.py:Z
+    command: python /setup_metabase.py
+    restart: "no"
+
+  # ── Trigger automático del ETL (corre una vez y termina) ──
+  etl-trigger:
+    image: apache/airflow:2.9.3-python3.10
+    container_name: etl-trigger
+    depends_on:
+      airflow-scheduler:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    environment:
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://admin:admin@postgres/app_db
+    entrypoint:
+      - bash
+      - -c
+      - |
+        until python3 -c "
+        import psycopg2
+        c = psycopg2.connect(host='postgres', dbname='app_db', user='admin', password='admin')
+        cur = c.cursor()
+        cur.execute(\"SELECT 1 FROM dag WHERE dag_id='etl_fitness'\")
+        exit(0 if cur.fetchone() else 1)
+        " 2>/dev/null; do
+          echo 'Esperando que el scheduler registre etl_fitness...' && sleep 5
+        done
+        airflow dags unpause etl_fitness
+        airflow dags trigger etl_fitness
+        echo 'etl-trigger: DONE'
+    restart: "no"
+
+volumes:
+  pg_data:
+  ch_data:
+  minio_data:
+  metabase_data:

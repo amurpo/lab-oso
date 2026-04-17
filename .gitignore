@@ -1,0 +1,23 @@
+# Airflow
+airflow/logs/
+airflow/plugins/
+airflow/__pycache__/
+airflow/dags/__pycache__/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.env
+*.egg-info/
+
+# IDE
+.vscode/
+.idea/
+
+# Docker
+*.override.yml
+
+# OS
+.DS_Store
+Thumbs.db
